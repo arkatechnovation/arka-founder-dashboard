@@ -30,7 +30,7 @@ This document is the single source of truth for the backend. The frontend servic
 - List rows add: `assigneeName, pendingFollowUps`.
 
 ### Enquiry (website submission)
-`id, companyId, websiteId (Website|null), name, phone, email, message, pageUrl, campaign, tags[], receivedAt, leadId, status (new_lead|attached_duplicate|manual), duplicateOfLeadId, raw (original payload)`
+`id, companyId, websiteId (Website|null), name, phone, email, company, services[], message, pageUrl, campaign, tags[], source, receivedAt, submittedAt?, submissionId?, formVersion?, repeatContact?, leadId, status (new_lead|attached_duplicate|manual), duplicateOfLeadId, raw (saved payload)`
 - List rows add: `lead { id, stage, assigneeId, assigneeName }, websiteLabel`.
 
 ### Website (integration)
@@ -38,7 +38,7 @@ This document is the single source of truth for the backend. The frontend servic
 - The secret key is returned ONLY by create and regenerate (`secretKey`). Store a hash server-side.
 
 ### Submission log
-`id, websiteId, receivedAt, status (accepted|duplicate|rejected), enquiryId, leadId, payload, source (form|webhook|test|manual)`
+`id, websiteId, receivedAt, status (accepted|duplicate|rejected), enquiryId?, leadId?, payload?, source (form|website|webhook|crm_preview|test|manual), submissionId?, formVersion?, repeatContact?, error? { code, message }`
 
 ### Client
 `id, companyId, name (primary contact), company, industry, address, city, lat, lng, phone, email, ownerUserId, leadId, status (active|inactive), notes, contacts [{ id, name, role, phone, email, primary }], interactions [{ id, type, summary, at, by }], createdAt`
@@ -134,11 +134,19 @@ In the live API, new staff receive a 24-hour temporary password and a sign-in li
 ### Enquiries & public intake
 | Method | Path | Notes |
 |---|---|---|
-| POST | /public/enquiries | **Public.** Auth by `X-Website-Key` header or `?key=`. Body: `{ name|full_name, phone|mobile, email, message|requirement, pageUrl|page_url, campaign|utm_campaign, tags[], ...any }`. Response `{ received: true, enquiryId, duplicate }`. Behaviour: validate key + `Origin`/`Referer` against `allowedDomains`; dedupe by normalised phone (last 10 digits) or lower-cased email → attach as interaction + `duplicateFlag` on the existing lead; else create lead `{ stage: new, source: website, assigneeId: null }`; apply round-robin if enabled; write submission log; notify owner + managers. **Spam protection (backend concern):** per-key and per-IP rate limits, honeypot field (`website` / `_hp` must be empty), optional reCAPTCHA/Turnstile token verification, payload size limit (16 KB), reject keys of inactive websites, strip HTML from text fields. |
+| POST | /public/enquiries | Authenticate with `X-Website-Key`. Existing clients can use `?key=` or a JSON `websiteKey` / `key`. Successful responses wrap `{ received: true, enquiryId, duplicate, replayed? }` in `data`. |
 | GET | /enquiries | Filters: `websiteId, status, campaign, assigned=false|true, q`. Scoped through lead visibility. |
 | GET | /enquiries/:id | Enquiry + `lead, website` |
 | POST | /enquiries | Manual entry `{ name, phone?, email?, message?, source?, websiteId?, campaign? }` → `{ enquiry, lead, duplicate }` (same dedupe) |
 | POST | /enquiries/bulk-assign | `{ ids[], assigneeId }` → assigns the underlying leads |
+
+**Version 2.** See [Website enquiry handoff](WEBSITE_ENQUIRY_HANDOFF.md) for the JSON payload, service labels, forwarding code and environment configuration. The CRM stores company, selected services, scope, page URL, campaign and receipt time in the same workspace document as the enquiry and lead. A matching contact with the same scope and selected services attaches to the matching lead while it is still unassigned and active. A returning contact with a new scope, or a request made after the matching lead leaves the unassigned queue, starts a new unassigned lead. The same website, source and submission ID with unchanged normalized data returns the original acknowledgement. Changed data with the same ID returns `409 IDEMPOTENCY_CONFLICT`.
+
+**Legacy.** Omitting `formVersion` keeps the legacy mapping `name|full_name, phone|mobile, email, message|requirement, pageUrl|page_url, campaign|utm_campaign, tags[]`. Existing contact matching and any configured round-robin assignment still apply.
+
+Browser requests with an `Origin` must come from the CRM or a hostname in the website's allowed domains. Server-side callers authenticate with the website key. Browsers may preflight the endpoint with `OPTIONS`. The POST checks the website key, origin, intake rate limit, body size, and `_gotcha` honeypot. Validation and submission-ID errors for recognized sites appear in the submissions log. CRM Preview uses the signed-in CRM session and integration permission and records `crm_preview`. CRM intake does not report website email delivery.
+
+The embed can be pasted into HTML, PHP templates or a WordPress Custom HTML block that permits scripts. For a client-rendered React or Next.js page, insert the trusted generated block as a contextual fragment in a mounted element so its inline script executes, or place it in a server-rendered HTML template. If the host uses a content security policy, authorize the snippet's script and style through that policy.
 
 ### Integrations
 | Method | Path | Notes |

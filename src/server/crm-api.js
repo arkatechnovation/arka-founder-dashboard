@@ -31,13 +31,21 @@ const activityScopes = {
 
 function enquiryHeaders(request) {
   const origin = request.headers.get('origin');
-  return origin ? {
+  return origin && /^https?:\/\/[^/]+$/i.test(origin) ? {
     ...noStore,
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-Website-Key',
     Vary: 'Origin',
   } : noStore;
+}
+
+function enquiryResponse(data, headers) {
+  if (data.rejection) {
+    const { status, code, message } = data.rejection;
+    return NextResponse.json({ error: { code, message } }, { status, headers });
+  }
+  return NextResponse.json({ data }, { headers });
 }
 
 export async function crmOptions(request, { params }) {
@@ -71,7 +79,7 @@ async function readBody(request, publicEnquiry) {
   if (Number(request.headers.get('content-length')) > maxRequestBytes) {
     throw new ApiError(413, 'The request or attachment is too large.');
   }
-  const raw = await request.text();
+  const raw = publicEnquiry ? await readEnquiryBody(request) : await request.text();
   if (!raw) return {};
   if (Buffer.byteLength(raw) > maxRequestBytes) throw new ApiError(413, 'The request or attachment is too large.');
   if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) {
@@ -86,6 +94,35 @@ async function readBody(request, publicEnquiry) {
   if (!body || Array.isArray(body) || typeof body !== 'object') throw new ApiError(422, 'Send a JSON object.');
   safeJson(body);
   return body;
+}
+
+async function readEnquiryBody(request) {
+  if (!request.body) return '';
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let raw = '';
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void reader.cancel().catch(() => {});
+  }, 8000);
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (timedOut) throw new ApiError(408, 'The request timed out. Please try again.', 'TIMEOUT');
+      if (done) return raw + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > maxRequestBytes) {
+        void reader.cancel().catch(() => {});
+        throw new ApiError(413, 'The request is too large.');
+      }
+      raw += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    clearTimeout(timer);
+    reader.releaseLock();
+  }
 }
 
 function validateLinks(state, user, path, body) {
@@ -365,6 +402,7 @@ async function authenticated(request, { workspaces, sessions, limits }, path, qu
   const data = outcome.invitation
     ? { ...outcome.data, invitationStatus: await sendStaffInvitation(request, outcome.invitation) }
     : outcome.data;
+  if (path === '/public/enquiries') return enquiryResponse(data, noStore);
   return NextResponse.json({ data }, { headers: noStore });
 }
 
@@ -373,7 +411,7 @@ export async function crmRequest(request, { params }) {
   const isPost = request.method === 'POST';
   const publicEnquiry = isPost && path === '/public/enquiries';
   const billingEmail = isPost && path === '/billing/email';
-  const headers = publicEnquiry ? enquiryHeaders(request) : noStore;
+  let headers = publicEnquiry ? enquiryHeaders(request) : noStore;
   try {
     if (path === '/billing/document-generated') throw new ApiError(404, 'Endpoint not found.');
     if (path === '/demo/reset') throw new ApiError(404, 'This endpoint is available only in demo mode.');
@@ -402,9 +440,14 @@ export async function crmRequest(request, { params }) {
       return sessionResponse(request, { ok: true });
     }
     if (publicEnquiry) {
+      await rateLimit(request, collections.limits, 'enquiry', 100, 60);
+      if (body.source === 'crm_preview' && typeof body.previewWebsiteId === 'string') {
+        headers = noStore;
+        assertRequestOrigin(request);
+        return await authenticated(request, collections, path, query, body, token);
+      }
       const key = request.headers.get('x-website-key') || query.key || body.websiteKey || body.key;
       if (typeof key !== 'string' || key.length > 128) throw new ApiError(401, 'Invalid or inactive website key.');
-      await rateLimit(request, collections.limits, 'enquiry', 100, 60);
       const workspace = await collections.workspaces.findOne({ 'state.websites.secret': key });
       if (!workspace) throw new ApiError(401, 'Invalid or inactive website key.');
       const data = await runWorkspaceRequest(collections.workspaces, workspace, (state) => {
@@ -412,15 +455,16 @@ export async function crmRequest(request, { params }) {
         if (!website) throw new ApiError(401, 'Invalid or inactive website key.');
         const origin = request.headers.get('origin');
         if (origin && origin !== crmOrigin(request)) {
-          let hostname;
-          try { hostname = new URL(origin).hostname; } catch { throw new ApiError(403, 'Website origin is not allowed.'); }
-          if (!website.allowedDomains.some((domain) => domain.toLowerCase() === hostname.toLowerCase())) {
+          let url;
+          try { url = new URL(origin); } catch { /* reject malformed origins below */ }
+          if (!url || !['http:', 'https:'].includes(url.protocol) || url.origin !== origin ||
+              !website.allowedDomains.some((domain) => typeof domain === 'string' && domain.toLowerCase() === url.hostname.toLowerCase())) {
             throw new ApiError(403, 'Website origin is not allowed.');
           }
         }
         return runRoute(state, request, path, { body, query: { ...query, key } });
       });
-      return NextResponse.json({ data }, { headers });
+      return enquiryResponse(data, headers);
     }
     return await authenticated(request, collections, path, query, body, token);
   } catch (failure) {

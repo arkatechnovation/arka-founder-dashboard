@@ -19,17 +19,17 @@ function buildUrl(path, params) {
   const qs = new URLSearchParams(); Object.entries(params || {}).forEach(([k, v]) => { if (v != null && v !== '') qs.set(k, v); });
   const base = API_BASE_URL.replace(/\/$/, ''); const q = qs.toString(); return `${base}${path}${q ? (path.includes('?') ? '&' : '?') + q : ''}`;
 }
-async function viaHttp(method, path, params, body, headers = {}) {
+async function viaHttp(method, path, params, body, headers = {}, signal) {
   const token = USE_COOKIE_SESSION ? null : getToken(); let res;
   const multipart = body instanceof FormData;
-  try { res = await fetch(buildUrl(path, params), { method, headers: { ...(!multipart ? { 'Content-Type': 'application/json' } : {}), Accept: 'application/json', ...(USE_COOKIE_SESSION && inInstalledApp() ? { 'X-Founder-Client': 'pwa' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers }, body: multipart ? body : body !== undefined ? JSON.stringify(body) : undefined, credentials: 'include' }); }
+  try { res = await fetch(buildUrl(path, params), { method, headers: { ...(!multipart ? { 'Content-Type': 'application/json' } : {}), Accept: 'application/json', ...(USE_COOKIE_SESSION && inInstalledApp() ? { 'X-Founder-Client': 'pwa' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers }, body: multipart ? body : body !== undefined ? JSON.stringify(body) : undefined, credentials: 'include', signal }); }
   catch (e) { throw new HttpError(0, 'Network error. Check your connection.', 'NETWORK'); }
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new HttpError(res.status, json.error?.message || res.statusText || 'Request failed', json.error?.code, json.error?.details);
   return json.data !== undefined ? json.data : json;
 }
-export async function request(method, path, { params, body, headers } = {}) {
-  try { return USE_MOCK_DATA ? await viaMock(method, path, params, body) : await viaHttp(method, path, params, body, headers); }
+export async function request(method, path, { params, body, headers, signal } = {}) {
+  try { return USE_MOCK_DATA ? await viaMock(method, path, params, body) : await viaHttp(method, path, params, body, headers, signal); }
   catch (e) { if (e.status === 401 && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('founderos:unauthorized')); throw e; }
 }
 export const api = {

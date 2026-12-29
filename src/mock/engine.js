@@ -162,6 +162,10 @@ function dispatchRequest(method, path, params, body, token) {
   const user = resolveUser(database, token);
   const { result, persistRequired } = executeRoute(database, method, pathname, { user, query, body, simulate: true });
   saveDb(persistRequired);
+  if (pathname === '/public/enquiries' && result.rejection) {
+    const { status, message, code } = result.rejection;
+    throw new ApiError(status, message, code);
+  }
   return result;
 }
 
@@ -178,7 +182,7 @@ export function executeRoute(database, method, pathname, { user, query = {}, bod
   const lastActivity = database.activities[0]?.id;
   const lastNotification = database.notifications[0]?.id;
   const result = m.handler(ctx);
-  if (user && database.companies.some((company) => company.id === user.companyId)) {
+  if (user && pathname !== '/public/enquiries' && database.companies.some((company) => company.id === user.companyId)) {
     if (method !== 'GET' && database.activities[0]?.id === lastActivity) {
       const entity = pathname.match(/^\/(clients|meetings|leads|projects|tasks|visits)\/([^/]+)(?:\/|$)/);
       if (entity) {

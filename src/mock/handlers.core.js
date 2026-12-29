@@ -3,6 +3,7 @@ import { route, paginate, applyFilters, inRange, requireFields, findOr404, ApiEr
 import { findDuplicateLead, nextRoundRobinAssignee, isLeadActive, computePerformance } from '@/lib/rules';
 import { LEAD_STAGES } from '@/lib/constants';
 import { avatarColors } from '@/lib/utils';
+import { parseWebsiteEnquiry } from '@/lib/website-enquiry.mjs';
 import { ensureDepartments, visiblePeople } from './departments';
 
 // ---------- Scoping (identical rules to the backend) ----------
@@ -269,45 +270,107 @@ route('POST', '/leads/:id/reopen', (ctx) => { ctx.assert('leads', 'edit'); const
 // ---------- Enquiry intake (website, webhook, test, manual) ----------
 export function intakeEnquiry(ctx, { website, payload, source, actorIsSystem = true }) {
   const { db, uid, iso, notify } = ctx; const companyId = website?.companyId || ctx.user?.companyId;
-  const actor = actorIsSystem ? { actorId: null, actorName: 'Website (' + (website?.label || 'enquiry') + ')' } : { actorId: ctx.user.id, actorName: ctx.user.name };
-  const systemUser = { companyId }; const leads = coll(db, systemUser, 'leads');
-  const normalized = { name: payload.name || payload.full_name || 'Website visitor', phone: payload.phone || payload.mobile || '', email: payload.email || '', message: payload.message || payload.requirement || '', pageUrl: payload.pageUrl || payload.page_url || '', campaign: payload.campaign || payload.utm_campaign || '', tags: payload.tags || [] };
-  const dup = findDuplicateLead(leads, normalized);
+  const isTest = ['test', 'crm_preview'].includes(source);
+  const actor = actorIsSystem ? { actorId: null, actorName: `${isTest ? 'CRM test' : 'Website'} (${website?.label || 'enquiry'})` } : { actorId: ctx.user.id, actorName: ctx.user.name };
+  const systemUser = { companyId };
+  const leads = coll(db, systemUser, 'leads').filter((lead) => ['test', 'crm_preview'].includes(lead.sourceMeta?.intakeSource) === isTest);
+  const versioned = payload.formVersion === 2;
+  const company = payload.company || '';
+  const services = versioned ? payload.services : [];
+  const normalized = { name: payload.name || payload.full_name || 'Website visitor', phone: payload.phone || payload.mobile || '', email: payload.email || '', company, services, message: payload.message || payload.requirement || '', pageUrl: payload.pageUrl || payload.page_url || '', campaign: payload.campaign || payload.utm_campaign || '', tags: payload.tags || [] };
+  const contact = findDuplicateLead(leads, normalized);
+  let dup = contact;
+  if (versioned && contact) {
+    // Attach a matching scope while its lead is still in the intake queue.
+    // A different scope or a new request after assignment needs a fresh inbox item.
+    const enquiryLeadIds = new Set(db.enquiries.filter((entry) =>
+      entry.companyId === companyId && entry.message === normalized.message &&
+      JSON.stringify(entry.services || []) === JSON.stringify(services),
+    ).map((entry) => entry.leadId));
+    dup = findDuplicateLead(leads.filter((lead) =>
+      enquiryLeadIds.has(lead.id) && !lead.assigneeId && isLeadActive(lead),
+    ), normalized);
+  }
   let lead = dup, status = 'new_lead';
   const logAct = (action, l, meta) => db.activities.unshift({ id: uid('act'), companyId, actorId: actorIsSystem ? null : ctx.user.id, actorName: actorIsSystem ? `Website (${website?.label || 'manual'})` : ctx.user.name, action, entityType: 'lead', entityId: l.id, entityName: l.name, meta, at: iso });
   if (dup) {
     status = 'attached_duplicate'; dup.duplicateFlag = true; dup.interactions.push({ id: uid('int'), type: 'enquiry', summary: `Repeat enquiry via ${website?.label || 'manual entry'}: ${normalized.message}`, at: iso, by: null, meta: { duplicate: true } }); touchLead(dup, iso); logAct('enquiry.duplicate_attached', dup);
   } else {
-    lead = { id: uid('l'), companyId, name: normalized.name, company: payload.company || '', phone: normalized.phone, email: normalized.email, source: source === 'manual' ? payload.source || 'website' : 'website', sourceMeta: { websiteId: website?.id || null, campaign: normalized.campaign, pageUrl: normalized.pageUrl }, stage: 'new', assigneeId: null, notes: normalized.message, lostReason: null, revisit: { flag: false, date: null }, proposalApproval: { status: 'none' }, stageHistory: [{ from: null, to: 'new', at: iso, by: null, note: `Created from ${source} enquiry` }], followUps: [], interactions: [{ id: uid('int'), type: 'enquiry', summary: `Website enquiry: ${normalized.message}`, at: iso, by: null }], clientId: null, duplicateFlag: false, lastActivityAt: iso, createdAt: iso, updatedAt: iso, createdBy: actorIsSystem ? null : ctx.user.id };
+    lead = { id: uid('l'), companyId, name: normalized.name, company, phone: normalized.phone, email: normalized.email, source: source === 'manual' ? payload.source || 'website' : 'website', sourceMeta: { websiteId: website?.id || null, campaign: normalized.campaign, pageUrl: normalized.pageUrl, intakeSource: source }, stage: 'new', assigneeId: null, notes: normalized.message, lostReason: null, revisit: { flag: false, date: null }, proposalApproval: { status: 'none' }, stageHistory: [{ from: null, to: 'new', at: iso, by: null, note: `Created from ${source} enquiry` }], followUps: [], interactions: [{ id: uid('int'), type: 'enquiry', summary: `${isTest ? 'CRM test' : 'Website enquiry'}: ${normalized.message}`, at: iso, by: null }], clientId: null, duplicateFlag: false, lastActivityAt: iso, createdAt: iso, updatedAt: iso, createdBy: actorIsSystem ? null : ctx.user.id };
     db.leads.unshift(lead); logAct('enquiry.received', lead, { websiteId: website?.id });
     const active = coll(db, systemUser, 'users').filter((u) => u.status === 'active').map((u) => u.id);
     const assignment = workspaceConfig(db, companyId).settings.assignment;
-    const rr = nextRoundRobinAssignee(assignment, active);
+    const rr = versioned ? { assigneeId: null } : nextRoundRobinAssignee(assignment, active);
     if (rr.assigneeId) { lead.assigneeId = rr.assigneeId; assignment.cursor = rr.cursor; notify(rr.assigneeId, { type: 'lead', ...actor, title: 'New enquiry auto-assigned to you', body: `${lead.name} via ${website?.label || 'website'}`, link: `/leads/${lead.id}`, self: true }); logAct('lead.auto_assigned', lead, { assigneeId: rr.assigneeId }); }
   }
-  const enquiry = { id: uid('e'), companyId, websiteId: website?.id || null, ...normalized, receivedAt: iso, leadId: lead.id, status: source === 'manual' && !dup ? 'manual' : status, duplicateOfLeadId: dup ? dup.id : null, raw: payload };
+  const enquiry = { id: uid('e'), companyId, websiteId: website?.id || null, websiteLabel: website?.label, ...normalized, source, receivedAt: iso, leadId: lead.id, status: source === 'manual' && !dup ? 'manual' : status, duplicateOfLeadId: dup ? dup.id : null, raw: payload };
+  if (versioned) Object.assign(enquiry, { formVersion: 2, submissionId: payload.submissionId, submittedAt: payload.submittedAt, repeatContact: Boolean(contact) });
   db.enquiries.unshift(enquiry);
-  db.submissions.unshift({ id: uid('sub'), companyId, websiteId: website?.id || null, receivedAt: iso, status: dup ? 'duplicate' : 'accepted', enquiryId: enquiry.id, leadId: lead.id, payload, source });
+  db.submissions.unshift({
+    id: uid('sub'), companyId, websiteId: website?.id || null, websiteLabel: website?.label, receivedAt: iso,
+    status: dup ? 'duplicate' : 'accepted', enquiryId: enquiry.id, leadId: lead.id, payload, source,
+    ...(versioned ? { submissionId: payload.submissionId, formVersion: 2, repeatContact: Boolean(contact) } : {}),
+  });
   if (website) { website.submissionsCount = (website.submissionsCount || 0) + 1; website.lastSubmissionAt = iso; }
   const recipients = coll(db, systemUser, 'users').filter((u) => ['owner', 'manager'].includes(u.role) && u.status === 'active').map((u) => u.id);
-  notify(recipients, { type: 'enquiry', ...actor, title: dup ? 'Duplicate enquiry attached' : lead.assigneeId ? 'New website enquiry (auto-assigned)' : 'New website enquiry', body: `${normalized.name}${website ? ` via ${website.label}` : ''}`, link: dup || lead.assigneeId ? `/leads/${lead.id}` : '/enquiries', self: true });
+  if (source !== 'crm_preview') notify(recipients, { type: 'enquiry', ...actor, title: dup ? 'Duplicate enquiry attached' : lead.assigneeId ? 'New website enquiry (auto-assigned)' : 'New website enquiry', body: `${normalized.name}${website ? ` via ${website.label}` : ''}`, link: dup || lead.assigneeId ? `/leads/${lead.id}` : '/enquiries', self: true });
   return { enquiry, lead, duplicate: !!dup };
 }
+function rejectWebsiteEnquiry(ctx, website, source, error, code, status) {
+  // Bound rejected-event storage and keep rejected payloads and keys out of it.
+  const rejected = ctx.db.submissions.filter((entry) => entry.companyId === website.companyId && entry.status === 'rejected');
+  if (rejected.length >= 100) {
+    const expire = new Set(rejected.slice(99).map((entry) => entry.id));
+    ctx.db.submissions = ctx.db.submissions.filter((entry) => !expire.has(entry.id));
+  }
+  ctx.db.submissions.unshift({
+    id: ctx.uid('sub'), companyId: website.companyId, websiteId: website.id, websiteLabel: website.label, receivedAt: ctx.iso,
+    status: 'rejected', source, error: { code, message: error },
+  });
+  return { rejection: { status, code, message: error } };
+}
+
 route('POST', '/public/enquiries', (ctx) => {
-  const key = ctx.query.key || ctx.body.websiteKey || ctx.body.key; const website = ctx.db.websites.find((w) => w.secret === key && w.active);
-  if (!website) throw new ApiError(401, 'Invalid or inactive website key');
-  const { enquiry, duplicate } = intakeEnquiry({ ...ctx, user: null }, { website, payload: ctx.body, source: 'webhook' });
+  const { body, db, query } = ctx;
+  const preview = body.source === 'crm_preview' && typeof body.previewWebsiteId === 'string';
+  let website;
+  if (preview) {
+    ctx.assert('integrations', 'view');
+    website = findOr404(coll(db, ctx.user, 'websites'), body.previewWebsiteId, 'Website');
+    if (body.formVersion !== 2) throw new ApiError(422, 'The preview requires form version 2.');
+  } else {
+    const key = query.key || body.websiteKey || body.key;
+    website = db.websites.find((site) => site.secret === key && site.active);
+    if (!website) throw new ApiError(401, 'Invalid or inactive website key.');
+  }
+  const source = preview ? 'crm_preview' : body.formVersion === 2 ? 'website' : 'webhook';
+  const parsed = parseWebsiteEnquiry(body, source);
+  if (parsed.error) return rejectWebsiteEnquiry(ctx, website, source, parsed.error, parsed.code, 422);
+  const { payload } = parsed;
+  if (payload.formVersion === 2) {
+    const existing = db.submissions.find((entry) =>
+      entry.websiteId === website.id && entry.companyId === website.companyId &&
+      entry.source === source && entry.submissionId === payload.submissionId,
+    );
+    if (existing) {
+      if (Object.keys(payload).some((field) => JSON.stringify(existing.payload[field]) !== JSON.stringify(payload[field]))) {
+        return rejectWebsiteEnquiry(ctx, website, source, 'This submission ID was already used for a different enquiry.', 'IDEMPOTENCY_CONFLICT', 409);
+      }
+      return { received: true, enquiryId: existing.enquiryId, duplicate: existing.status === 'duplicate', replayed: true };
+    }
+  }
+  const { enquiry, duplicate } = intakeEnquiry({ ...ctx, user: null }, { website, payload, source });
   return { received: true, enquiryId: enquiry.id, duplicate };
 }, { public: true, noFail: true });
 route('GET', '/enquiries', ({ db, user, query, assert }) => {
   assert('enquiries', 'view'); const leads = Object.fromEntries(scopedLeads(db, user).map((l) => [l.id, l]));
-  let list = applyFilters(scopedEnquiries(db, user), query, ['websiteId', 'status', 'campaign']).map((e) => ({ ...e, lead: leads[e.leadId] ? { id: e.leadId, stage: leads[e.leadId].stage, assigneeId: leads[e.leadId].assigneeId, assigneeName: userName(db, leads[e.leadId].assigneeId) } : null, websiteLabel: db.websites.find((w) => w.id === e.websiteId)?.label || 'Manual' }));
-  if (query.assigned === 'false') list = list.filter((e) => e.lead && !e.lead.assigneeId && e.status !== 'attached_duplicate' && isLeadActive(leads[e.leadId]));
+  let list = applyFilters(scopedEnquiries(db, user), query, ['websiteId', 'status', 'campaign']).map((e) => ({ ...e, lead: leads[e.leadId] ? { id: e.leadId, stage: leads[e.leadId].stage, assigneeId: leads[e.leadId].assigneeId, assigneeName: userName(db, leads[e.leadId].assigneeId) } : null, websiteLabel: db.websites.find((w) => w.id === e.websiteId)?.label || e.websiteLabel || (e.websiteId ? 'Former website' : 'Manual') }));
+  if (query.assigned === 'false') list = list.filter((e) => e.lead && !e.lead.assigneeId && (e.status !== 'attached_duplicate' || e.formVersion === 2) && isLeadActive(leads[e.leadId]));
   if (query.assigned === 'true') list = list.filter((e) => e.lead?.assigneeId);
-  return paginate(list, query, { searchKeys: ['name', 'phone', 'email', 'message', 'campaign'], defaultSort: 'receivedAt' });
+  return paginate(list, query, { searchKeys: ['name', 'phone', 'email', 'company', 'services', 'message', 'campaign'], defaultSort: 'receivedAt' });
 });
 route('POST', '/enquiries', (ctx) => { ctx.assert('enquiries', 'create'); requireFields(ctx.body, ['name']); const website = ctx.body.websiteId ? findOr404(coll(ctx.db, ctx.user, 'websites'), ctx.body.websiteId, 'Website') : null; const { enquiry, lead, duplicate } = intakeEnquiry(ctx, { website, payload: ctx.body, source: 'manual', actorIsSystem: false }); return { enquiry, lead, duplicate }; });
-route('GET', '/enquiries/:id', ({ db, user, params, assert }) => { assert('enquiries', 'view'); const e = assertVisible(scopedEnquiries(db, user), params.id, 'Enquiry'); return { ...e, lead: db.leads.find((l) => l.id === e.leadId) || null, website: db.websites.find((w) => w.id === e.websiteId) || null }; });
+route('GET', '/enquiries/:id', ({ db, user, params, assert }) => { assert('enquiries', 'view'); const e = assertVisible(scopedEnquiries(db, user), params.id, 'Enquiry'); const website = db.websites.find((w) => w.id === e.websiteId); return { ...e, lead: db.leads.find((l) => l.id === e.leadId) || null, website: website ? safeSite(website) : null }; });
 route('POST', '/enquiries/bulk-assign', (ctx) => { ctx.assert('enquiries', 'assign'); const enq = scopedEnquiries(ctx.db, ctx.user).filter((e) => ctx.body.ids.includes(e.id)); const leadIds = [...new Set(enq.map((e) => e.leadId))]; const leads = scopedLeads(ctx.db, ctx.user).filter((l) => leadIds.includes(l.id)); leads.forEach((l) => assignLead(ctx, l, ctx.body.assigneeId)); return { assigned: leads.length }; });
 
 // ---------- Integrations ----------
@@ -318,7 +381,7 @@ route('PATCH', '/integrations/websites/:id', ({ db, user, params, body, assert, 
 route('DELETE', '/integrations/websites/:id', ({ db, user, params, assert, log }) => { assert('integrations', 'delete'); const w = findOr404(coll(db, user, 'websites'), params.id, 'Website'); db.websites = db.websites.filter((x) => x.id !== w.id); log('integration.website_removed', 'website', w.id, w.label); return { ok: true }; });
 route('POST', '/integrations/websites/:id/regenerate-key', ({ db, user, params, assert, uid, log }) => { assert('integrations', 'edit'); const w = findOr404(coll(db, user, 'websites'), params.id, 'Website'); w.secret = `fos_live_${uid('').slice(1)}${Math.random().toString(36).slice(2, 10)}`; w.keyHint = w.secret.slice(-4); log('integration.key_regenerated', 'website', w.id, w.label); return { website: safeSite(w), secretKey: w.secret }; });
 route('POST', '/integrations/websites/:id/test', (ctx) => { ctx.assert('integrations', 'view'); const w = findOr404(coll(ctx.db, ctx.user, 'websites'), ctx.params.id, 'Website'); const n = Math.floor(Math.random() * 900) + 100; const payload = { name: `Test Visitor ${n}`, phone: `+91 90000${n}00`, email: `test${n}@example.com`, message: 'This is a test enquiry generated from the integrations page.', pageUrl: `https://${w.domain}/contact`, campaign: 'test_submission', tags: ['test'], ...(ctx.body || {}) }; const { enquiry, duplicate } = intakeEnquiry(ctx, { website: w, payload, source: 'test' }); return { received: true, enquiryId: enquiry.id, leadId: enquiry.leadId, duplicate }; });
-route('GET', '/integrations/submissions', ({ db, user, query, assert }) => { assert('integrations', 'view'); const sites = Object.fromEntries(coll(db, user, 'websites').map((w) => [w.id, w.label])); return paginate(applyFilters(coll(db, user, 'submissions'), query, ['websiteId', 'status']).map((s) => ({ ...s, websiteLabel: sites[s.websiteId] || 'Manual' })), query, { searchKeys: ['payload.name', 'payload.phone', 'payload.email'], defaultSort: 'receivedAt' }); });
+route('GET', '/integrations/submissions', ({ db, user, query, assert }) => { assert('integrations', 'view'); const sites = Object.fromEntries(coll(db, user, 'websites').map((w) => [w.id, w.label])); return paginate(applyFilters(coll(db, user, 'submissions'), query, ['websiteId', 'status']).map((s) => ({ ...s, websiteLabel: sites[s.websiteId] || s.websiteLabel || (s.websiteId ? 'Former website' : 'Manual') })), query, { searchKeys: ['payload.name', 'payload.phone', 'payload.email', 'payload.company', 'payload.services', 'error.code'], defaultSort: 'receivedAt' }); });
 
 // ---------- Clients ----------
 const clientDetail = (db, user, c) => {
